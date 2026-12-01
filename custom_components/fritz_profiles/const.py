@@ -11,6 +11,8 @@ CONF_SCAN_INTERVAL: Final = "scan_interval"
 
 DEFAULT_HOST: Final = "fritz.box"
 DEFAULT_SCAN_INTERVAL: Final = 30
+# Failed polls in a row that keep the last data before entities go unavailable
+MAX_TOLERATED_FAILURES: Final = 3
 
 PLATFORMS: Final = [Platform.SELECT, Platform.SWITCH, Platform.SENSOR, Platform.BUTTON, Platform.BINARY_SENSOR]
 

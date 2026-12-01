@@ -1,10 +1,12 @@
 """FritzBox LUA API client for profile management."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import aiohttp
@@ -12,6 +14,12 @@ import aiohttp
 _LOGGER = logging.getLogger(__name__)
 
 SID_INVALID = "0000000000000000"
+
+# A page fetch is tried this often before the poll counts as failed.
+FETCH_ATTEMPTS = 2
+FETCH_RETRY_DELAY = 2.0
+# MAC addresses rarely change; the network device list is the slowest page.
+NETWORK_REFRESH_INTERVAL = 600.0
 
 
 def normalize_mac(value: str | None) -> str | None:
@@ -50,6 +58,9 @@ class FritzProfilesApi:
         self._session = session
         self._sid: str | None = None
         self._base_url = f"http://{host}"
+        self._network_devices: list[dict[str, Any]] | None = None
+        self._network_fetched_at = 0.0
+        self._network_unresolved_uids: set[str] = set()
 
     # ------------------------------------------------------------------
     # Authentication
@@ -64,8 +75,8 @@ class FritzProfilesApi:
             ) as resp:
                 resp.raise_for_status()
                 text = await resp.text()
-        except aiohttp.ClientError as err:
-            raise CannotConnectError(str(err)) from err
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise CannotConnectError(_describe(err)) from err
 
         challenge = self._parse_xml_value(text, "Challenge")
         if not challenge:
@@ -85,8 +96,8 @@ class FritzProfilesApi:
             ) as resp:
                 resp.raise_for_status()
                 text = await resp.text()
-        except aiohttp.ClientError as err:
-            raise CannotConnectError(str(err)) from err
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise CannotConnectError(_describe(err)) from err
 
         sid = self._parse_xml_value(text, "SID")
         if not sid or sid == SID_INVALID:
@@ -105,7 +116,7 @@ class FritzProfilesApi:
                 data={"logout": "1", "sid": self._sid},
                 timeout=aiohttp.ClientTimeout(total=5),
             )
-        except aiohttp.ClientError:
+        except (aiohttp.ClientError, TimeoutError):
             pass
         self._sid = None
 
@@ -156,8 +167,8 @@ class FritzProfilesApi:
                 self._sid = None
                 await self.async_login()
 
-        network_response = await self._fetch_page("netDev", {"xhr": "1", "xhrId": "all"})
-        self._add_network_identity(devices, network_response)
+        await self._async_update_network_devices(devices)
+        self._add_network_identity(devices, self._network_devices or [])
 
         _LOGGER.debug(
             "Loaded %d profiles, %d devices, %d tickets from FritzBox",
@@ -183,8 +194,8 @@ class FritzProfilesApi:
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 resp.raise_for_status()
-        except aiohttp.ClientError as err:
-            raise CannotConnectError(str(err)) from err
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise CannotConnectError(_describe(err)) from err
         _LOGGER.debug("Ticket list reset")
         self._sid = None
 
@@ -205,8 +216,8 @@ class FritzProfilesApi:
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 resp.raise_for_status()
-        except aiohttp.ClientError as err:
-            raise CannotConnectError(str(err)) from err
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise CannotConnectError(_describe(err)) from err
         # The FritzBox silently invalidates the SID after processing a profile
         # change. Force re-login on the next coordinator poll to avoid stale-SID
         # failures (UpdateFailed / unavailable entities).
@@ -358,29 +369,80 @@ class FritzProfilesApi:
             await self.async_login()
 
     async def _fetch_page(self, page: str, parameters: dict[str, str] | None = None) -> str:
-        """Fetch a data.lua page and return raw HTML."""
-        assert self._sid
+        """Fetch a data.lua page, retrying once after a timeout or connection error."""
+        for attempt in range(1, FETCH_ATTEMPTS + 1):
+            try:
+                return await self._post_page(page, parameters)
+            except CannotConnectError as err:
+                if attempt == FETCH_ATTEMPTS:
+                    raise
+                _LOGGER.debug(
+                    "Fetching page %s failed (%s), retrying in %.0f s",
+                    page,
+                    err,
+                    FETCH_RETRY_DELAY,
+                )
+                await asyncio.sleep(FETCH_RETRY_DELAY)
+        raise AssertionError("unreachable")
+
+    async def _post_page(self, page: str, parameters: dict[str, str] | None) -> str:
+        """POST to data.lua once, re-logging in on 403, and return raw HTML."""
+        await self._ensure_logged_in()
         try:
             async with self._session.post(
                 f"{self._base_url}/data.lua",
                 data={"sid": self._sid, "page": page, **(parameters or {})},
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
-                if resp.status == 403:
-                    _LOGGER.debug("Got 403 on page %s, re-logging in", page)
-                    self._sid = None
-                    await self.async_login()
-                    async with self._session.post(
-                        f"{self._base_url}/data.lua",
-                        data={"sid": self._sid, "page": page, **(parameters or {})},
-                        timeout=aiohttp.ClientTimeout(total=15),
-                    ) as retry:
-                        retry.raise_for_status()
-                        return await retry.text()
-                resp.raise_for_status()
-                return await resp.text()
-        except aiohttp.ClientError as err:
-            raise CannotConnectError(str(err)) from err
+                if resp.status != 403:
+                    resp.raise_for_status()
+                    return await resp.text()
+            _LOGGER.debug("Got 403 on page %s, re-logging in", page)
+            self._sid = None
+            await self.async_login()
+            async with self._session.post(
+                f"{self._base_url}/data.lua",
+                data={"sid": self._sid, "page": page, **(parameters or {})},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as retry:
+                retry.raise_for_status()
+                return await retry.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise CannotConnectError(_describe(err)) from err
+
+    async def _async_update_network_devices(self, devices: list[dict[str, Any]]) -> None:
+        """Refresh the cached network device list when it is stale or incomplete.
+
+        A failed refresh keeps the previous list, so a slow netDev page cannot
+        fail the whole poll once MAC addresses are known.
+        """
+        unresolved = {
+            device["uid"]
+            for device in devices
+            if self._find_network_device(device, devices, self._network_devices or []) is None
+        }
+        age = time.monotonic() - self._network_fetched_at
+        if (
+            self._network_devices is not None
+            and age < NETWORK_REFRESH_INTERVAL
+            and unresolved <= self._network_unresolved_uids
+        ):
+            return
+        try:
+            response = await self._fetch_page("netDev", {"xhr": "1", "xhrId": "all"})
+            network_devices = self._parse_network_devices(response)
+        except CannotConnectError as err:
+            if self._network_devices is None:
+                raise
+            _LOGGER.warning("Network device list unavailable, using cached list: %s", err)
+            return
+        self._network_devices = network_devices
+        self._network_fetched_at = time.monotonic()
+        self._network_unresolved_uids = {
+            device["uid"]
+            for device in devices
+            if self._find_network_device(device, devices, network_devices) is None
+        }
 
     @staticmethod
     def _parse_xml_value(text: str, tag: str) -> str | None:
@@ -408,8 +470,8 @@ class FritzProfilesApi:
         return f"{challenge}-{hashlib.md5(response_str.encode('utf-16-le')).hexdigest()}"
 
     @staticmethod
-    def _add_network_identity(devices: list[dict[str, Any]], response: str) -> None:
-        """Join profile rows to network devices by UID or an unambiguous name."""
+    def _parse_network_devices(response: str) -> list[dict[str, Any]]:
+        """Parse the netDev JSON response into a list of network devices."""
         try:
             data = json.loads(response).get("data", {})
         except (ValueError, AttributeError) as err:
@@ -423,19 +485,30 @@ class FritzProfilesApi:
         network_devices = active + passive
         if any(not isinstance(device, dict) for device in network_devices):
             raise CannotConnectError("Invalid network device record")
-        by_uid = {device["UID"]: device for device in network_devices if device.get("UID")}
-        by_name: dict[str, list[dict[str, Any]]] = {}
-        for device in network_devices:
-            by_name.setdefault(device.get("name", ""), []).append(device)
-        profile_name_counts: dict[str, int] = {}
+        return network_devices
+
+    @staticmethod
+    def _find_network_device(
+        device: dict[str, Any],
+        devices: list[dict[str, Any]],
+        network_devices: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Match a profile row by UID, or by a name unique on both sides."""
+        for network_device in network_devices:
+            if network_device.get("UID") and network_device["UID"] == device["uid"]:
+                return network_device
+        if sum(1 for other in devices if other["name"] == device["name"]) != 1:
+            return None
+        matches = [nd for nd in network_devices if nd.get("name", "") == device["name"]]
+        return matches[0] if len(matches) == 1 else None
+
+    @classmethod
+    def _add_network_identity(
+        cls, devices: list[dict[str, Any]], network_devices: list[dict[str, Any]]
+    ) -> None:
+        """Join profile rows to network devices by UID or an unambiguous name."""
         for device in devices:
-            profile_name_counts[device["name"]] = profile_name_counts.get(device["name"], 0) + 1
-        for device in devices:
-            network_device = by_uid.get(device["uid"])
-            if network_device is None:
-                matches = by_name.get(device["name"], [])
-                if len(matches) == 1 and profile_name_counts[device["name"]] == 1:
-                    network_device = matches[0]
+            network_device = cls._find_network_device(device, devices, network_devices)
             if network_device is None:
                 continue
             if network_device.get("UID"):
@@ -443,3 +516,8 @@ class FritzProfilesApi:
             mac = normalize_mac(network_device.get("mac", ""))
             if mac:
                 device["mac"] = mac
+
+
+def _describe(err: BaseException) -> str:
+    """Return a readable error text; timeouts often have an empty message."""
+    return str(err) or type(err).__name__

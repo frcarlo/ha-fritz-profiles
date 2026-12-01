@@ -77,6 +77,10 @@ class DeviceIdentityTests(unittest.TestCase):
             cls.entity = load_module(f"{PACKAGE}.entity", "entity.py")
             cls.integration = load_module(f"{PACKAGE}.integration", "__init__.py")
 
+    def network_join(self, devices, payload):
+        api = self.api.FritzProfilesApi
+        api._add_network_identity(devices, api._parse_network_devices(json.dumps(payload)))
+
     def device(self, uid="landevice1", name="iPhone", mac="AA:BB:CC:DD:EE:01"):
         return {"uid": uid, "name": name, "mac": mac}
 
@@ -101,23 +105,23 @@ class DeviceIdentityTests(unittest.TestCase):
             del d["mac"]
         payload = {"data": {"active": [{"UID": "landevice2", "name": "iPhone", "mac": "AA:BB:CC:DD:EE:02"}],
                             "passive": [{"UID": "landevice1", "name": "iPhone", "mac": "AA:BB:CC:DD:EE:01"}]}}
-        self.api.FritzProfilesApi._add_network_identity(devices, json.dumps(payload))
+        self.network_join(devices, payload)
         self.assertEqual([d["mac"] for d in devices], ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])
 
     def test_user_uid_join_rejects_ambiguous_names(self):
         payload = {"data": {"active": [{"UID": "landevice1", "name": "iPhone", "mac": "AA:BB:CC:DD:EE:01"}], "passive": []}}
         devices = [{"uid": "user1", "name": "iPhone"}]
-        self.api.FritzProfilesApi._add_network_identity(devices, json.dumps(payload))
+        self.network_join(devices, payload)
         self.assertEqual(devices[0]["landevice_uid"], "landevice1")
         devices = [{"uid": "user1", "name": "iPhone"}, {"uid": "user2", "name": "iPhone"}]
-        self.api.FritzProfilesApi._add_network_identity(devices, json.dumps(payload))
+        self.network_join(devices, payload)
         self.assertTrue(all("mac" not in d for d in devices))
 
     def test_invalid_network_response_fails_update(self):
         for response in ("<html>Login</html>", '{"data": []}',
                          '{"data": {"active": null}}', '{"data": {"active": [1]}}'):
             with self.assertRaises(self.api.CannotConnectError):
-                self.api.FritzProfilesApi._add_network_identity([], response)
+                self.api.FritzProfilesApi._parse_network_devices(response)
 
     def test_lookup_tracks_mac_after_uid_change_and_rename(self):
         device = self.device()

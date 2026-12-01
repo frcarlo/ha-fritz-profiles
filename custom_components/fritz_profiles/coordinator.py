@@ -12,7 +12,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import AuthenticationError, CannotConnectError, FritzProfilesApi
-from .const import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN, MAX_TOLERATED_FAILURES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,18 +39,32 @@ class FritzProfilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         # Set after super().__init__() to avoid being overridden by base class
         self.config_entry = entry
+        self._consecutive_failures = 0
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
             data = await self.api.async_get_profiles()
-            _LOGGER.debug(
-                "Coordinator update: %d profiles, %d devices, %d tickets",
-                len(data.get("profiles", {})),
-                len(data.get("devices", [])),
-                len(data.get("tickets", [])),
-            )
-            return data
         except AuthenticationError as err:
             raise UpdateFailed(f"Authentication error: {err}") from err
-        except CannotConnectError as err:
-            raise UpdateFailed(f"Cannot connect to FritzBox: {err}") from err
+        except (CannotConnectError, TimeoutError) as err:
+            reason = str(err) or type(err).__name__
+            self._consecutive_failures += 1
+            if self.data is not None and self._consecutive_failures <= MAX_TOLERATED_FAILURES:
+                # The FritzBox web UI is often briefly too slow to answer. Keep the
+                # last known state so entities do not flap to unavailable.
+                _LOGGER.info(
+                    "FritzBox not reachable (%s), keeping last data (failure %d of %d)",
+                    reason,
+                    self._consecutive_failures,
+                    MAX_TOLERATED_FAILURES,
+                )
+                return self.data
+            raise UpdateFailed(f"Cannot connect to FritzBox: {reason}") from err
+        self._consecutive_failures = 0
+        _LOGGER.debug(
+            "Coordinator update: %d profiles, %d devices, %d tickets",
+            len(data.get("profiles", {})),
+            len(data.get("devices", [])),
+            len(data.get("tickets", [])),
+        )
+        return data
